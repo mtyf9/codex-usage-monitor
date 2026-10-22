@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod diagnose;
+mod display_targets;
 mod localization;
 mod models;
 mod native_interop;
@@ -13,6 +14,7 @@ mod quota_tooltip;
 mod recovery_events;
 mod retry_after;
 mod settings_store;
+mod taskbar_layout;
 mod theme;
 mod tray_icon;
 mod updater;

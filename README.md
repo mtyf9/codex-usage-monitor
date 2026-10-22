@@ -9,7 +9,7 @@
 
 ![Screenshot](.github/animation.gif)
 
-This animation shows the original segmented-bar design. Current builds let you choose segmented or continuous bars in **Appearance**.
+This animation shows the original design. The default new style puts quota text and reset information above continuous bars, including when squeezed. Choose **Appearance → Widget style** to switch between the new and classic styles; classic bar options are grouped under **Classic options**. Shrinking stays on the selected side of the taskbar, preserving the right edge for right-side placement. Text is measured before dropping labels; concise percentages and reset values remain visible at a readable minimum width. Layout failures and a full taskbar do not automatically hide the widget; when no free gap exists, some buttons may be overlapped.
 
 A lightweight native Windows taskbar widget for monitoring Codex usage, with optional Claude Code and Google Antigravity usage display.
 
@@ -26,12 +26,12 @@ It sits in your taskbar and shows how much of your Codex usage window remains wi
 - Optional low-quota alerts at 10%, 20%, or 30% remaining, deduplicated per reset window
 - Independent display controls for the 5-hour and weekly rows
 - A small native widget that lives directly in the Windows taskbar
-- One system tray icon that matches the desktop app icon
+- One standard tray icon for the menu, notifications and toggling the taskbar widget; quota progress bars stay in the taskbar
 - Left-click the tray icon to toggle the taskbar widget on or off
 - Right-click options for refresh, monitored services, usage rows, quota alerts, update frequency, language, startup, widget visibility, and updates
 - Multi-monitor taskbar placement, so the widget can live on the taskbar for the screen you prefer
 - Appearance options for palette, bar style, bar thickness, and text size
-- Claude and OpenAI marks for each service column, with Codex shown in green
+- Codex uses green quota bars without a provider icon, saving taskbar space
 - Quota windows that a service does not report show `--` and an empty bar instead of a false 100%
 - Each service refreshes and retries on its own; a failed refresh keeps the last numbers and marks them `*`
 - Hover over a service column to see its last successful update, next refresh, and any error
@@ -97,8 +97,9 @@ codex-usage
 Once running, it will appear in your taskbar and as one tray icon in the notification area.
 
 - Drag the left divider to move the taskbar widget
+- The widget snaps to the nearest free space without covering taskbar buttons. A temporary layout-query failure preserves the last verified layout rather than hiding after three seconds. Before the first layout is available the widget waits; if the full widget does not fit, it shrinks into the widest gap and progressively removes labels and numbers. At the smallest width two dynamic bars remain, with full quota details on hover. If Explorer occupies every gap, a minimum-width chip remains in the taskbar and may overlap a small part of its buttons. Width restores automatically when space returns. The standard tray icon remains available for the menu; it is not a quota progress display. It never floats above the taskbar. Layout changes are checked every second; the saved position remains your preferred position.
 - Choose **Settings → Pin to the left edge of the taskbar** to keep the widget at the left edge instead of next to the tray
-- On multi-monitor setups, choose **Settings → Display** from the right-click menu or drag the widget onto another taskbar. The selection is saved; the primary taskbar is used while the selected display is disconnected, and the widget returns when it reconnects.
+- On multi-monitor setups, choose **Settings → Taskbar display** from the right-click menu or drag the widget onto another taskbar. The menu shows display model, resolution, and primary status. Selection is saved by the physical display device path rather than enumeration order or DISPLAY number. Other displays being added, removed, rearranged, or made primary do not change that preference. The primary taskbar is used temporarily while the selected display is disconnected; the widget returns when it reconnects. A delayed Explorer taskbar is detected by the periodic display check.
 - Right-click the taskbar widget or tray icon for refresh, monitored services, usage rows, quota alerts, update frequency, Start with Windows, reset position, language, updates, and exit
 - Left-click the tray icon to toggle the taskbar widget on or off
 - Enable `Start with Windows` from the right-click menu if you want it to launch automatically when you sign in
@@ -117,7 +118,7 @@ Claude Desktop and Claude Code CLI use separate local sessions. Signing in to Cl
 
 ### System Tray Icon
 
-The app always shows one tray icon using the same embedded icon as the executable and desktop shortcut, regardless of how many services are enabled.
+Quota progress is shown only in the taskbar. The tray uses the standard app icon for opening the menu, toggling visibility, notifications, and a hover summary. Numeric and tray-only quota display modes have been removed because Windows does not provide a wider notification-icon slot.
 
 Hovering over the tray icon shows a compact summary for all enabled services. Left-clicking it toggles the taskbar widget; right-clicking it opens the settings menu.
 
@@ -150,9 +151,19 @@ Refresh behavior:
 - When a login expires or credentials are missing, the app stops retrying that service until its credentials file changes or you choose **Refresh**.
 - Shortly after a quota window resets, the app checks again so the new window shows quickly.
 
+### Transparent background
+
+Enable **Appearance → Fully transparent background** for zero-alpha background pixels while keeping text and bars visible. This setting is saved independently of the color palette.
+
+### Compact display
+
+The default new layout keeps percentages and reset values above thin continuous bars. At narrow widths it shortens redundant words before dropping row labels. Classic layout offers an optional detailed display at normal width. Layout and classic preferences are saved across restarts.
+
+Choose **Settings → Taskbar position → Left side of taskbar / Right side of taskbar (beside tray)**. Selecting a side clears manual offsets; choosing it again keeps the same side. Reset position keeps the selected side.
+
 ### Appearance
 
-Right-click the widget or tray icon and open **Appearance** to choose a system, high-contrast dark, or high-contrast light palette; continuous or segmented bars; standard or slim bars; and standard or larger text. High-contrast palettes add a solid backdrop and bold text for readability over translucent taskbars. The **Recommended: translucent dark taskbar** action applies high-contrast dark colors, slim continuous rounded bars, and larger text. The widget also fits its height to the selected taskbar, avoiding clipped rows on 40-pixel taskbars. Appearance choices are saved in `settings.json`; existing settings keep their previous appearance until changed.
+Right-click the widget or tray icon and open **Appearance**. This is the single location for widget layout, palette, transparency, and text size. New layout uses thin continuous bars with reset values. Only classic layout exposes **Classic options (at normal width)** for detailed rows, continuous/segmented bars, and standard/slim thickness; squeezed rows use thin continuous bars. Fully transparent background overrides palette backgrounds. **Apply dark taskbar preset** changes palette, text size, and classic bar options while preserving layout, transparency, and the classic detail preference. **Reset appearance** resets all appearance choices including layout and background, keeping monitor and position preferences. Choices are saved in `settings.json`.
 
 ## Diagnostics
 
@@ -205,7 +216,7 @@ What the app sends over the network:
 - Requests to ChatGPT's Codex usage endpoint to read your Codex usage and rate-limit information, if Codex is enabled
 - Requests to Google's Cloud Code / Antigravity endpoints to read your Antigravity quota information, if Antigravity is enabled
 - Requests to GitHub only if you use the app's update check / self-update feature
-- If proxy environment variables such as `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` are set, those outbound requests may use that proxy
+- Explicit proxy environment variables take priority. Without environment routing overrides, the app follows the current Windows manual HTTPS proxy, including when launched from Explorer or at sign-in. PAC auto-configuration is not supported.
 
 What the app stores locally:
 

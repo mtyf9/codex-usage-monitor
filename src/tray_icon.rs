@@ -99,7 +99,7 @@ fn copy_wide<const N: usize>(s: &str, buf: &mut [u16; N]) {
     buf[len] = 0;
 }
 
-fn add(hwnd: HWND, tooltip: &str) {
+fn add(hwnd: HWND, data: &TrayIconData) {
     let hicon = create_icon();
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -109,7 +109,7 @@ fn add(hwnd: HWND, tooltip: &str) {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = hicon;
-        copy_wide(tooltip, &mut nid.szTip);
+        copy_wide(&data.tooltip, &mut nid.szTip);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         if !hicon.is_invalid() {
             let _ = DestroyIcon(hicon);
@@ -117,7 +117,7 @@ fn add(hwnd: HWND, tooltip: &str) {
     }
 }
 
-fn update(hwnd: HWND, tooltip: &str) {
+fn update(hwnd: HWND, data: &TrayIconData) {
     let hicon = create_icon();
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -126,7 +126,7 @@ fn update(hwnd: HWND, tooltip: &str) {
         nid.uID = APP_TRAY_ICON_ID;
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = hicon;
-        copy_wide(tooltip, &mut nid.szTip);
+        copy_wide(&data.tooltip, &mut nid.szTip);
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         if !hicon.is_invalid() {
             let _ = DestroyIcon(hicon);
@@ -150,8 +150,8 @@ pub fn sync(hwnd: HWND, icon: Option<&TrayIconData>) {
     remove_id(hwnd, LEGACY_ANTIGRAVITY_TRAY_ICON_ID);
 
     if let Some(icon) = icon {
-        add(hwnd, &icon.tooltip);
-        update(hwnd, &icon.tooltip);
+        add(hwnd, icon);
+        update(hwnd, icon);
     } else {
         remove_id(hwnd, APP_TRAY_ICON_ID);
     }

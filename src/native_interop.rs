@@ -25,6 +25,7 @@ pub const TIMER_COUNTDOWN: usize = 2;
 pub const TIMER_UPDATE_CHECK: usize = 4;
 pub const TIMER_FRESHNESS: usize = 5;
 pub const TIMER_TASKBAR_RETRY: usize = 6;
+pub const TIMER_LAYOUT_WATCH: usize = 7;
 
 // Custom messages
 pub const WM_APP: u32 = 0x8000;
@@ -84,6 +85,27 @@ pub fn taskbar_monitor_device(taskbar: &TaskbarWindow) -> Option<String> {
     }
 }
 
+/// Names and stable device paths corresponding to the same taskbar snapshot.
+pub fn taskbar_displays(taskbars: &[TaskbarWindow]) -> Vec<crate::display_targets::DisplayTarget> {
+    let mut targets = crate::display_targets::active_targets();
+    targets.sort_by(|a, b| a.key.cmp(&b.key));
+    taskbars
+        .iter()
+        .map(|taskbar| {
+            let gdi_name = taskbar_monitor_device(taskbar).unwrap_or_default();
+            targets
+                .iter()
+                .find(|t| t.gdi_name.eq_ignore_ascii_case(&gdi_name))
+                .cloned()
+                .unwrap_or_else(|| crate::display_targets::DisplayTarget {
+                    key: gdi_name.clone(),
+                    name: gdi_name.clone(),
+                    gdi_name,
+                })
+        })
+        .collect()
+}
+
 pub fn find_taskbars() -> Vec<TaskbarWindow> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let taskbars = &mut *(lparam.0 as *mut Vec<TaskbarWindow>);
@@ -107,6 +129,22 @@ pub fn find_taskbars() -> Vec<TaskbarWindow> {
     let mut taskbars: Vec<TaskbarWindow> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut taskbars as *mut _ as isize));
+        // Explorer's primary taskbar can be omitted from EnumWindows even
+        // while FindWindow still resolves it. Do not treat that as disconnect.
+        let class = wide_str("Shell_TrayWnd");
+        if let Ok(primary) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+            if !primary.is_invalid() && !taskbars.iter().any(|t| t.hwnd == primary) {
+                if let Some(rect) =
+                    get_taskbar_rect(primary).or_else(|| get_window_rect_safe(primary))
+                {
+                    taskbars.push(TaskbarWindow {
+                        hwnd: primary,
+                        rect,
+                        is_primary: true,
+                    });
+                }
+            }
+        }
     }
     taskbars.sort_by_key(|taskbar| {
         (
@@ -175,11 +213,12 @@ pub fn get_window_rect_safe(hwnd: HWND) -> Option<RECT> {
 /// Embed our window as a child of the taskbar
 pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) {
     unsafe {
-        // Preserve existing extended style, add tool window + no activate
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        // Only reset the legacy startup popup alpha mode once. Removing
+        // WS_EX_LAYERED from an already-rendered child discards its surface;
+        // subsequent UpdateLayeredWindow calls with no destination point fail.
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        // Reset alpha mode used by the startup popup fallback before switching
-        // back to UpdateLayeredWindow rendering inside the taskbar.
-        if ex_style & WS_EX_LAYERED.0 as i32 != 0 {
+        if style & WS_CHILD_STYLE == 0 && ex_style & WS_EX_LAYERED.0 as i32 != 0 {
             let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as i32));
         }
         let _ = SetWindowLongW(
@@ -189,11 +228,21 @@ pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) {
         );
 
         // Change from popup to child
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let new_style = (style & !WS_POPUP_STYLE) | WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE;
         let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
 
-        let _ = SetParent(hwnd, taskbar_hwnd);
+        if let Err(error) = SetParent(hwnd, taskbar_hwnd) {
+            crate::diagnose::log_error("SetParent taskbar failed", error);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -213,6 +262,21 @@ mod attachment_tests {
                 w!("attachment-test"),
                 WS_POPUP,
                 0,
+                0,
+                20,
+                20,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let second_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("second-taskbar-test"),
+                WS_POPUP,
+                50,
                 0,
                 20,
                 20,
@@ -275,15 +339,121 @@ mod attachment_tests {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            assert!(rendered.is_ok());
+            // Reproduce the real lifecycle: draw, reattach, resize, draw again.
+            for round in 0..20 {
+                let target = if round % 2 == 0 {
+                    second_parent
+                } else {
+                    parent
+                };
+                embed_in_taskbar(child, target);
+                assert_eq!(GetParent(child).unwrap(), target);
+                let size = SIZE {
+                    cx: if round % 2 == 0 { 1 } else { 2 },
+                    cy: 2,
+                };
+                let _ = MoveWindow(child, 1, 1, size.cx, size.cy, false);
+                UpdateLayeredWindow(
+                    child,
+                    None,
+                    None,
+                    Some(&size),
+                    dc,
+                    Some(&point),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .unwrap_or_else(|error| panic!("switch {round} must redraw: {error}"));
+            }
             let _ = SelectObject(dc, old);
             let _ = DeleteObject(bitmap);
             let _ = DeleteDC(dc);
             let _ = DestroyWindow(child);
             let _ = DestroyWindow(parent);
+            let _ = DestroyWindow(second_parent);
             assert!(
                 rendered.is_ok(),
                 "fallback alpha mode must not prevent taskbar rendering: {rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "reattaches an invisible 2px test window across actual taskbars"]
+    fn live_taskbar_switch_keeps_layered_rendering() {
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let old_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let taskbars = find_taskbars();
+            assert!(taskbars.len() >= 2, "needs at least two connected taskbars");
+            let child = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("invisible-layered-switch-test"),
+                WS_POPUP,
+                0,
+                0,
+                2,
+                2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40,
+                    biWidth: 2,
+                    biHeight: -2,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            std::slice::from_raw_parts_mut(bits as *mut u32, 4).fill(0xffffffff);
+            let old_bitmap = SelectObject(dc, bitmap);
+            let point = POINT::default();
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            };
+            for round in 0..12 {
+                let taskbar = taskbars[round % taskbars.len()];
+                embed_in_taskbar(child, taskbar.hwnd);
+                assert_eq!(GetParent(child).unwrap(), taskbar.hwnd);
+                let _ = MoveWindow(child, 0, 0, 2, 2, false);
+                let result = UpdateLayeredWindow(
+                    child,
+                    None,
+                    if round == 0 { Some(&point) } else { None },
+                    Some(&SIZE { cx: 2, cy: 2 }),
+                    dc,
+                    Some(&point),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                assert!(result.is_ok(), "real taskbar switch {round}: {result:?}");
+                assert!(!IsWindowVisible(child).as_bool());
+            }
+            println!(
+                "12 switches across {} real taskbars: layered drawing succeeded each time",
+                taskbars.len()
+            );
+            SelectObject(dc, old_bitmap);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            let _ = DestroyWindow(child);
+            SetThreadDpiAwarenessContext(old_dpi);
         }
     }
 }

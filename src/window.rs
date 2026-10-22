@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::diagnose;
+use crate::display_targets;
 use crate::localization::{self, LanguageId, Strings};
 use crate::models::AppUsageData;
 use crate::native_interop::{
@@ -32,6 +33,7 @@ use crate::quota_text;
 use crate::quota_tooltip;
 use crate::recovery_events;
 use crate::settings_store;
+use crate::taskbar_layout;
 use crate::theme;
 use crate::tray_icon;
 use crate::updater::{self, InstallChannel, ReleaseDescriptor, UpdateCheckResult};
@@ -59,6 +61,7 @@ struct AppState {
     win_event_hook: Option<HWINEVENTHOOK>,
     is_dark: bool,
     embedded: bool,
+    placement: taskbar_layout::Placement,
     language_override: Option<LanguageId>,
     language: LanguageId,
     appearance: Appearance,
@@ -98,6 +101,7 @@ struct AppState {
 
     taskbar_index: usize,
     monitor_device: Option<String>,
+    waiting_for_taskbar: bool,
     tray_offset: i32,
     anchor_left: bool,
     dragging: bool,
@@ -131,6 +135,7 @@ const IDM_ADAPTIVE_REFRESH: u16 = 14;
 const IDM_START_WITH_WINDOWS: u16 = 20;
 const IDM_RESET_POSITION: u16 = 30;
 const IDM_ANCHOR_LEFT: u16 = 34;
+const IDM_ANCHOR_RIGHT: u16 = 35;
 const IDM_VERSION_ACTION: u16 = 31;
 const IDM_LANG_SYSTEM: u16 = 40;
 const IDM_LANG_ENGLISH: u16 = 41;
@@ -164,11 +169,82 @@ const IDM_FONT_STANDARD: u16 = 97;
 const IDM_FONT_LARGE: u16 = 98;
 const IDM_APPEARANCE_RECOMMENDED: u16 = 99;
 const IDM_APPEARANCE_RESET: u16 = 100;
+const IDM_DETAILED: u16 = 101;
+const IDM_TRANSPARENT_BACKGROUND: u16 = 104;
+const IDM_STYLE_MODERN: u16 = 105;
+const IDM_STYLE_CLASSIC: u16 = 106;
 const IDM_MONITOR_FIRST: u16 = 200;
 const MAX_MONITOR_MENU_ITEMS: usize = 100;
+static MONITOR_MENU_TARGETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
+const WM_APP_LAYOUT_UPDATED: u32 = WM_APP + 20;
+
+static TASKBAR_LAYOUT: Mutex<Option<taskbar_layout::Snapshot>> = Mutex::new(None);
+
+fn spawn_layout_watch() {
+    std::thread::spawn(|| {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        unsafe {
+            // UIA bounds and SHAppBarMessage must both use physical pixels.
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return;
+            }
+            if let Ok(automation) =
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            {
+                loop {
+                    let target = {
+                        let state = lock_state();
+                        state
+                            .as_ref()
+                            .and_then(|s| s.taskbar_hwnd.map(|h| (h.0 as isize, s.hwnd)))
+                    };
+                    let Some((taskbar, widget)) = target else {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    };
+                    let taskbar_hwnd = HWND(taskbar as *mut _);
+                    if let Some(bounds) = native_interop::get_taskbar_rect(taskbar_hwnd) {
+                        let occupied =
+                            taskbar_layout::occupied_ranges(&automation, taskbar_hwnd, bounds);
+                        let mut snapshot = TASKBAR_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_ok = snapshot.as_ref().is_some_and(|s| s.query_ok);
+                        let next = taskbar_layout::Snapshot::observe(
+                            snapshot.take(),
+                            taskbar,
+                            bounds,
+                            occupied,
+                            Instant::now(),
+                        );
+                        if was_ok != next.query_ok {
+                            diagnose::log(format!(
+                                "layout query ok={} keeping_previous={} age_ms={}",
+                                next.query_ok,
+                                next.occupied.is_some(),
+                                next.scanned_at.elapsed().as_millis()
+                            ));
+                        }
+                        *snapshot = Some(next);
+                        drop(snapshot);
+                        let _ = PostMessageW(
+                            widget.to_hwnd(),
+                            WM_APP_LAYOUT_UPDATED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            CoUninitialize();
+        }
+    });
+}
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -269,16 +345,24 @@ fn relaunch_self() {
 fn spawn_taskbar_watchdog() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+        if EXIT_REQUESTED.load(Ordering::Relaxed) {
+            return;
+        }
         let stored = {
             let state = lock_state();
-            state.as_ref().and_then(|s| s.taskbar_hwnd)
+            state
+                .as_ref()
+                .and_then(|s| s.taskbar_hwnd.map(|h| (h, s.hwnd)))
         };
         // Only relevant once we have embedded into a taskbar at least once.
-        let Some(old) = stored else {
+        let Some((old, widget)) = stored else {
             continue;
         };
         let taskbars = native_interop::find_taskbars();
-        if !taskbars.is_empty() && !taskbars.iter().any(|taskbar| taskbar.hwnd == old) {
+        if !taskbars.is_empty()
+            && (!taskbars.iter().any(|taskbar| taskbar.hwnd == old)
+                || !unsafe { IsWindow(widget.to_hwnd()) }.as_bool())
+        {
             let new = taskbars[0].hwnd;
             diagnose::log(format!(
                 "watchdog: taskbar changed old={:?} new={:?} -> relaunching",
@@ -374,23 +458,46 @@ enum FontSize {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WidgetStyle {
+    #[default]
+    Modern,
+    Classic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Appearance {
+    style: WidgetStyle,
     palette: Palette,
     bar_style: BarStyle,
     bar_thickness: BarThickness,
     font_size: FontSize,
+    detailed: bool,
+    transparent_background: bool,
 }
 
 impl Appearance {
     fn translucent_dark_taskbar() -> Self {
         Self {
+            style: WidgetStyle::Modern,
             palette: Palette::HighContrastDark,
             bar_style: BarStyle::Continuous,
             bar_thickness: BarThickness::Slim,
             font_size: FontSize::Large,
+            detailed: false,
+            transparent_background: false,
         }
     }
+    fn with_dark_taskbar_preset(self) -> Self {
+        Self {
+            style: self.style,
+            transparent_background: self.transparent_background,
+            detailed: self.detailed,
+            ..Self::translucent_dark_taskbar()
+        }
+    }
+
     fn is_dark(self, system_is_dark: bool) -> bool {
         match self.palette {
             Palette::System => system_is_dark,
@@ -877,44 +984,24 @@ fn sync_tray_icons(hwnd: HWND) {
 }
 
 fn toggle_widget_visibility(hwnd: HWND) {
-    let new_visible = {
+    {
         let mut state = lock_state();
         if let Some(s) = state.as_mut() {
             s.widget_visible = !s.widget_visible;
-            s.widget_visible
         } else {
             return;
         }
-    };
-    save_state_settings();
-    unsafe {
-        if new_visible {
-            position_at_taskbar();
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            render_layered();
-        } else {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
     }
+    save_state_settings();
+    position_at_taskbar();
+    render_layered();
+    sync_tray_icons(hwnd);
 }
 
-fn attach_to_taskbar(hwnd: HWND, requested_index: usize) -> bool {
-    let taskbars = native_interop::find_taskbars();
-    if taskbars.is_empty() {
-        diagnose::log("taskbar not found; using fallback popup window");
-        return false;
-    }
-
-    let index = requested_index.min(taskbars.len().saturating_sub(1));
-    let taskbar = taskbars[index];
+fn attach_to_taskbar(hwnd: HWND, taskbar: native_interop::TaskbarWindow, index: usize) -> bool {
     diagnose::log(format!(
-        "taskbar selected index={index} count={} hwnd={:?} rect=({}, {}, {}, {})",
-        taskbars.len(),
-        taskbar.hwnd,
-        taskbar.rect.left,
-        taskbar.rect.top,
-        taskbar.rect.right,
-        taskbar.rect.bottom
+        "taskbar selected index={index} hwnd={:?} rect=({}, {}, {}, {})",
+        taskbar.hwnd, taskbar.rect.left, taskbar.rect.top, taskbar.rect.right, taskbar.rect.bottom
     ));
 
     let old_hook = {
@@ -926,6 +1013,10 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize) -> bool {
     }
 
     native_interop::embed_in_taskbar(hwnd, taskbar.hwnd);
+    if unsafe { GetParent(hwnd) }.ok() != Some(taskbar.hwnd) {
+        diagnose::log("taskbar attachment failed; waiting for Explorer layout");
+        return false;
+    }
 
     let tray_notify = native_interop::find_child_window(taskbar.hwnd, "TrayNotifyWnd");
     if tray_notify.is_some() {
@@ -951,29 +1042,9 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize) -> bool {
         s.win_event_hook = hook;
         s.taskbar_index = index;
         s.embedded = true;
+        s.placement = taskbar_layout::Placement::AwaitingLayout;
     }
     true
-}
-
-fn preferred_taskbar_index(
-    taskbars: &[native_interop::TaskbarWindow],
-    monitor_device: Option<&str>,
-    legacy_index: usize,
-) -> usize {
-    match monitor_device {
-        Some(device) => taskbars
-            .iter()
-            .position(|taskbar| {
-                native_interop::taskbar_monitor_device(taskbar).as_deref() == Some(device)
-            })
-            .unwrap_or_else(|| {
-                taskbars
-                    .iter()
-                    .position(|taskbar| taskbar.is_primary)
-                    .unwrap_or(0)
-            }),
-        None => legacy_index.min(taskbars.len().saturating_sub(1)),
-    }
 }
 
 fn refresh_taskbar_selection(hwnd: HWND) {
@@ -981,17 +1052,75 @@ fn refresh_taskbar_selection(hwnd: HWND) {
     if taskbars.is_empty() {
         return;
     }
+    let displays = native_interop::taskbar_displays(&taskbars);
     let (preferred, legacy_index, current) = {
         let state = lock_state();
         let Some(s) = state.as_ref() else { return };
         (s.monitor_device.clone(), s.taskbar_index, s.taskbar_hwnd)
     };
-    let index = preferred_taskbar_index(&taskbars, preferred.as_deref(), legacy_index);
-    if current != Some(taskbars[index].hwnd) {
-        attach_to_taskbar(hwnd, index);
+    // Failure to read display identities must not hide a valid current attachment.
+    if preferred.is_some()
+        && displays.iter().all(|d| d.key == d.gdi_name)
+        && taskbars.iter().any(|t| Some(t.hwnd) == current)
+    {
+        return;
+    }
+    if let Some(key) = preferred.as_deref() {
+        if !displays
+            .iter()
+            .any(|d| d.key.eq_ignore_ascii_case(key) || d.gdi_name.eq_ignore_ascii_case(key))
+        {
+            let connected = display_targets::active_targets();
+            // A connected screen may temporarily have no Explorer taskbar.
+            // Wait on that screen rather than treating it as an unplug and moving away.
+            if connected.is_empty()
+                || connected.iter().any(|d| {
+                    d.key.eq_ignore_ascii_case(key) || d.gdi_name.eq_ignore_ascii_case(key)
+                })
+            {
+                if let Some(s) = lock_state().as_mut() {
+                    s.waiting_for_taskbar = true;
+                }
+                // Keep the last valid attachment visible while Explorer rebuilds.
+                return;
+            }
+        }
+    }
+    if let Some(s) = lock_state().as_mut() {
+        s.waiting_for_taskbar = false;
+    }
+    let primary = taskbars.iter().position(|t| t.is_primary).unwrap_or(0);
+    let Some(index) =
+        display_targets::selected_index(&displays, preferred.as_deref(), primary, legacy_index)
+    else {
+        return;
+    };
+    if current != Some(taskbars[index].hwnd) && !attach_to_taskbar(hwnd, taskbars[index], index) {
+        return;
+    }
+    let should_pin = preferred.is_none()
+        || preferred
+            .as_ref()
+            .is_some_and(|key| key.eq_ignore_ascii_case(&displays[index].gdi_name));
+    let changed = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        s.taskbar_index = index;
+        if should_pin
+            && !displays[index].key.is_empty()
+            && s.monitor_device.as_ref() != Some(&displays[index].key)
+        {
+            s.monitor_device = Some(displays[index].key.clone());
+            true
+        } else {
+            false
+        }
+    };
+    // Never persist a temporary fallback monitor over a disconnected preferred target.
+    if changed {
+        save_state_settings();
     }
 }
-
 fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)> {
     native_interop::find_taskbars()
         .into_iter()
@@ -1649,7 +1778,10 @@ fn active_model_count(show_claude_code: bool, show_codex: bool, show_antigravity
     (show_claude_code as i32 + show_codex as i32 + show_antigravity as i32).max(1)
 }
 
-fn row_bar_segment_count(active_models: i32) -> i32 {
+fn row_bar_segment_count(active_models: i32, appearance: Appearance) -> i32 {
+    if !appearance.detailed {
+        return if active_models == 1 { 3 } else { 2 };
+    }
     match active_models {
         1 => SEGMENT_COUNT,
         2 => 5,
@@ -1705,6 +1837,19 @@ unsafe fn create_widget_font(appearance: Appearance) -> HFONT {
 /// Label and quota-text column widths in physical pixels, measured with the
 /// fonts used for drawing so larger text and longer translations still fit.
 fn usage_layout_widths(language: LanguageId, appearance: Appearance) -> (i32, i32) {
+    if !appearance.detailed {
+        return (
+            usage_layout_widths(
+                language,
+                Appearance {
+                    detailed: true,
+                    ..appearance
+                },
+            )
+            .0,
+            sc(quota_text::reset_offset(appearance.font_px()) - 8 + 3),
+        );
+    }
     let reset_x = sc(quota_text::reset_offset(appearance.font_px()));
     let fallback = if language == LanguageId::SimplifiedChinese {
         (
@@ -1765,9 +1910,16 @@ fn usage_percent_for_display(language: LanguageId, used_percentage: f64) -> f64 
 }
 
 fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: Appearance) -> i32 {
-    let bar_segments = row_bar_segment_count(active_models);
+    if appearance.style == WidgetStyle::Modern {
+        return sc(if appearance.font_size == FontSize::Large {
+            180
+        } else {
+            156
+        }) * active_models;
+    }
+    let bar_segments = row_bar_segment_count(active_models, appearance);
     let (label_width, text_width) = usage_layout_widths(language, appearance);
-    let model_width = model_usage_width(bar_segments, text_width);
+    let model_width = model_usage_width(bar_segments, text_width, false);
 
     sc(LEFT_DIVIDER_W)
         + sc(DIVIDER_RIGHT_MARGIN)
@@ -1778,16 +1930,40 @@ fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: 
         + sc(RIGHT_MARGIN)
 }
 
-fn total_widget_width_for_state(state: &AppState) -> i32 {
-    total_widget_width_for(
-        active_model_count(
-            state.show_claude_code,
-            state.show_codex,
-            state.show_antigravity,
-        ),
-        state.language,
-        state.appearance,
-    )
+fn minimum_widget_width_for(count: i32, language: LanguageId, appearance: Appearance) -> i32 {
+    // The narrowest supported normal layout still contains percentage + reset.
+    let (_, resets) = usage_layout_samples(language);
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let font = create_widget_font(appearance);
+        let old = SelectObject(dc, font);
+        let mut width = sc(88);
+        for reset in resets {
+            let value = quota_text::concise_reset(&format!("100% {reset}"));
+            width = width.max(row_text_width(dc, &value) + sc(4));
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(font);
+        let _ = DeleteDC(dc);
+        width * count.max(1)
+    }
+}
+
+fn row_text_width(dc: HDC, text: &str) -> i32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    if unsafe { GetTextExtentPoint32W(dc, &wide, &mut size) }.as_bool() {
+        size.cx
+    } else {
+        i32::MAX / 4
+    }
+}
+
+fn fit_row_text(dc: HDC, label: &str, text: &str, width: i32) -> String {
+    quota_text::row_text_candidates(label, text)
+        .into_iter()
+        .find(|candidate| row_text_width(dc, candidate) <= width)
+        .unwrap_or_else(|| quota_text::compact_value(text).to_string())
 }
 
 fn total_widget_width() -> i32 {
@@ -1804,7 +1980,15 @@ fn total_widget_width() -> i32 {
             })
             .unwrap_or((1, LanguageId::English, Appearance::default()))
     };
+    let claude_icon = lock_state()
+        .as_ref()
+        .is_some_and(|s| s.show_claude_code && s.appearance.style == WidgetStyle::Classic);
     total_widget_width_for(active_models, language, appearance)
+        + if claude_icon {
+            sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+        } else {
+            0
+        }
 }
 
 fn claude_accent_color() -> Color {
@@ -1956,7 +2140,13 @@ pub fn run() {
             WS_POPUP,
             0,
             0,
-            total_widget_width_for(initial_model_count, language, settings.appearance),
+            total_widget_width_for(initial_model_count, language, settings.appearance)
+                + if settings.show_claude_code && settings.appearance.style == WidgetStyle::Classic
+                {
+                    sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+                } else {
+                    0
+                },
             sc(WIDGET_HEIGHT),
             HWND::default(),
             HMENU::default(),
@@ -1985,7 +2175,6 @@ pub fn run() {
         diagnose::log(format!("main window created hwnd={:?}", hwnd));
 
         let is_dark = theme::is_dark_mode();
-        let mut embedded = false;
 
         {
             let mut state = lock_state();
@@ -1996,6 +2185,7 @@ pub fn run() {
                 win_event_hook: None,
                 is_dark,
                 embedded: false,
+                placement: taskbar_layout::Placement::AwaitingLayout,
                 language_override,
                 language,
                 appearance: settings.appearance,
@@ -2038,6 +2228,7 @@ pub fn run() {
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
                 monitor_device: settings.monitor_device.clone(),
+                waiting_for_taskbar: false,
                 tray_offset: settings.tray_offset,
                 anchor_left: settings.anchor_left,
                 dragging: false,
@@ -2048,43 +2239,15 @@ pub fn run() {
             });
         }
 
-        // Try to embed in taskbar
-        let taskbars = native_interop::find_taskbars();
-        let selected_index = preferred_taskbar_index(
-            &taskbars,
-            settings.monitor_device.as_deref(),
-            settings.taskbar_index,
-        );
-        if attach_to_taskbar(hwnd, selected_index) {
-            embedded = true;
-        } else {
-            // During login Explorer may create its taskbar after this app starts.
-            SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
-        }
-
-        // If not embedded, fall back to topmost popup with SetLayeredWindowAttributes
-        if !embedded {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-
+        // Pin the first selection before any topology changes can reorder taskbars.
+        refresh_taskbar_selection(hwnd);
+        SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
         // Register system tray icon(s)
         sync_tray_icons(hwnd);
 
-        // Position and show (only if widget_visible preference is true)
+        // Only show after a safe gap has been detected.
         position_at_taskbar();
-        if settings.widget_visible {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-        diagnose::log("window shown");
+        diagnose::log("taskbar/tray display initialized");
 
         // Initial render via UpdateLayeredWindow (for embedded) or InvalidateRect (fallback)
         render_layered();
@@ -2099,6 +2262,7 @@ pub fn run() {
         };
         SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
         SetTimer(hwnd, TIMER_FRESHNESS, 30_000, None);
+        SetTimer(hwnd, native_interop::TIMER_LAYOUT_WATCH, 1_000, None);
 
         // Watch for explorer.exe restarts so we can re-embed and re-add the tray
         // icon (the shell discards tray registrations when it restarts). This
@@ -2106,6 +2270,7 @@ pub fn run() {
         // the taskbar, our embedded child window stops receiving all messages
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
+        spawn_layout_watch();
 
         // Initial poll
         let send_hwnd = SendHwnd::from_hwnd(hwnd);
@@ -2145,7 +2310,23 @@ fn update_quota_tooltips() {
             let chinese = s.language == LanguageId::SimplifiedChinese;
             let count = active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity);
             let (label_width, text_width) = usage_layout_widths(s.language, s.appearance);
-            let width = model_usage_width(row_bar_segment_count(count), text_width);
+            let width = model_usage_width(
+                row_bar_segment_count(count, s.appearance),
+                text_width,
+                false,
+            );
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(s.hwnd.to_hwnd(), &mut client);
+            }
+            let full_width = total_widget_width_for(count, s.language, s.appearance)
+                + if s.show_claude_code && s.appearance.style == WidgetStyle::Classic {
+                    sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+                } else {
+                    0
+                };
+            let squeezed = s.appearance.style == WidgetStyle::Modern || client.right < full_width;
+            let mut column = 0;
             let mut left = sc(LEFT_DIVIDER_W)
                 + sc(DIVIDER_RIGHT_MARGIN)
                 + label_width
@@ -2176,9 +2357,31 @@ fn update_quota_tooltips() {
                 if !visible {
                     continue;
                 }
+                let width = width
+                    + if id == 0 {
+                        sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+                    } else {
+                        0
+                    };
+                let (region_left, region_right) = if squeezed {
+                    let left = client.right * column / count;
+                    column += 1;
+                    (left, client.right * column / count)
+                } else {
+                    (left, left + width)
+                };
                 let description =
                     s.monitor.services[id].description(SystemTime::now(), Instant::now(), chinese);
-                let mut text = format!("{name}\n{description}");
+                let mut text = format!(
+                    "{}\n{description}",
+                    service_tooltip(
+                        name,
+                        session,
+                        weekly,
+                        s.show_session_window,
+                        s.show_weekly_window
+                    )
+                );
                 if s.monitor.services[id].error.is_some() && session == "!" {
                     text.push_str(if chinese {
                         "\n本服务本次未返回额度。"
@@ -2196,9 +2399,9 @@ fn update_quota_tooltips() {
                 }
                 regions.push((
                     RECT {
-                        left,
+                        left: region_left,
                         top: 0,
-                        right: left + width,
+                        right: region_right,
                         bottom: sc(WIDGET_HEIGHT),
                     },
                     text,
@@ -2365,20 +2568,14 @@ fn render_layered() {
         // System mode blends with the taskbar. High contrast modes use a solid
         // backdrop, so text stays legible even over translucent wallpapers.
         let bg_bgr = bg_color.to_colorref();
-        let bg_alpha = if appearance.palette == Palette::System {
+        let bg_alpha = if appearance.transparent_background {
+            0u32
+        } else if appearance.palette == Palette::System {
             1u32
         } else {
             255u32
         };
-        let pixel_data = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
-        for px in pixel_data.iter_mut() {
-            let rgb = *px & 0x00FFFFFF;
-            if rgb == bg_bgr {
-                *px = (bg_alpha << 24) | if bg_alpha == 1 { 0 } else { rgb };
-            } else {
-                *px = rgb | 0xFF000000;
-            }
-        }
+        finalize_layered_pixels(bits as *mut u32, pixel_count, bg_bgr, bg_alpha);
 
         // Push to window via UpdateLayeredWindow
         let pt_src = POINT { x: 0, y: 0 };
@@ -2393,7 +2590,7 @@ fn render_layered() {
             AlphaFormat: 1, // AC_SRC_ALPHA
         };
 
-        let _ = UpdateLayeredWindow(
+        let rendered = UpdateLayeredWindow(
             hwnd,
             screen_dc,
             None,
@@ -2404,12 +2601,34 @@ fn render_layered() {
             Some(&blend),
             ULW_ALPHA,
         );
+        if let Err(error) = rendered {
+            diagnose::log_error("UpdateLayeredWindow failed", error);
+        } else {
+            static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
+            if !FIRST_FRAME.swap(true, Ordering::Relaxed) {
+                diagnose::log(format!("first layered frame succeeded: {width}x{height}"));
+            }
+        }
 
         // Cleanup
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
+    }
+}
+
+unsafe fn finalize_layered_pixels(bits: *mut u32, count: usize, bg_bgr: u32, bg_alpha: u32) {
+    // Complete GDI writes before editing the DIB's alpha bytes directly.
+    let _ = GdiFlush();
+    let pixel_data = std::slice::from_raw_parts_mut(bits, count);
+    for px in pixel_data {
+        let rgb = *px & 0x00FFFFFF;
+        *px = if rgb == bg_bgr {
+            (bg_alpha << 24) | if bg_alpha <= 1 { 0 } else { rgb }
+        } else {
+            rgb | 0xFF000000
+        };
     }
 }
 
@@ -2467,6 +2686,54 @@ fn paint_content(
         FillRect(hdc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush);
 
+        let count = active_model_count(show_claude_code, show_codex, show_antigravity);
+        let full_width = total_widget_width_for(count, language, appearance)
+            + if show_claude_code && appearance.style == WidgetStyle::Classic {
+                sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+            } else {
+                0
+            };
+        if appearance.style == WidgetStyle::Modern || width < full_width {
+            paint_squeezed(
+                hdc,
+                width,
+                height,
+                language,
+                appearance,
+                text_color,
+                track,
+                &[
+                    (
+                        show_claude_code,
+                        session_pct,
+                        session_text,
+                        weekly_pct,
+                        weekly_text,
+                        *accent,
+                    ),
+                    (
+                        show_codex,
+                        codex_session_pct,
+                        codex_session_text,
+                        codex_weekly_pct,
+                        codex_weekly_text,
+                        *codex_accent,
+                    ),
+                    (
+                        show_antigravity,
+                        antigravity_session_pct,
+                        antigravity_session_text,
+                        antigravity_weekly_pct,
+                        antigravity_weekly_text,
+                        *antigravity_accent,
+                    ),
+                ],
+                show_session_window,
+                show_weekly_window,
+            );
+            return;
+        }
+
         // Left divider
         let divider_h = sc(25);
         let divider_top = (height - divider_h) / 2;
@@ -2523,16 +2790,9 @@ fn paint_content(
         // One provider mark per column, centered across the visible quota rows.
         let icon_size = sc(provider_icons::SIZE);
         let icon_y = (height - icon_size) / 2;
-        let active_models = active_model_count(show_claude_code, show_codex, show_antigravity);
-        let model_width = model_usage_width(row_bar_segment_count(active_models), text_width)
-            + sc(MODEL_RIGHT_MARGIN);
-        let mut icon_x = content_x + label_width + sc(LABEL_RIGHT_MARGIN);
+        let icon_x = content_x + label_width + sc(LABEL_RIGHT_MARGIN);
         if show_claude_code {
             provider_icons::draw(hdc, icon_x, icon_y, icon_size, Provider::Claude);
-            icon_x += model_width;
-        }
-        if show_codex {
-            provider_icons::draw(hdc, icon_x, icon_y, icon_size, Provider::Codex);
         }
 
         if show_session_window {
@@ -2908,6 +3168,14 @@ fn tray_reposition_is_suppressed() -> bool {
 
 fn position_at_taskbar() {
     refresh_dpi();
+    let waiting = {
+        let state = lock_state();
+        state.as_ref().is_some_and(|s| s.waiting_for_taskbar)
+    };
+    if waiting {
+        // No automatic hiding: keep the last visible frame until reattachment.
+        return;
+    }
     // Drop the app-state lock before any Win32 call that may synchronously
     // re-enter our window procedure.
     let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd) = {
@@ -2916,11 +3184,6 @@ fn position_at_taskbar() {
             Some(s) => s,
             None => return,
         };
-
-        // Don't fight the user's drag
-        if s.dragging {
-            return;
-        }
 
         let taskbar_hwnd = match s.taskbar_hwnd {
             Some(h) => h,
@@ -2979,34 +3242,100 @@ fn position_at_taskbar() {
     }
 
     let widget_height = sc(WIDGET_HEIGHT).min(taskbar_height);
-    let y = compute_anchor_y(anchor_top, anchor_height, widget_height);
-    if embedded {
-        // Child window: coordinates relative to parent (taskbar)
-        let x = compute_anchor_x(
+    let desired = compute_anchor_x(
+        taskbar_rect.left,
+        tray_left,
+        widget_width,
+        tray_offset,
+        anchor_left,
+    );
+    let (count, language, appearance) = {
+        let state = lock_state();
+        let Some(s) = state.as_ref() else { return };
+        (
+            active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity),
+            s.language,
+            s.appearance,
+        )
+    };
+    let minimum_width = minimum_widget_width_for(count, language, appearance);
+    let (placement, widget_width) = {
+        let layout = TASKBAR_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+        let occupied = layout
+            .as_ref()
+            .filter(|l| l.taskbar == taskbar_hwnd.0 as isize && l.bounds == taskbar_rect)
+            .and_then(|l| l.occupied.as_ref());
+        // Missing UIA data is not a reason to hide. Use the preferred position
+        // until controls are available, then fit on the same side as usual.
+        let ranges = if embedded {
+            occupied.map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let (x, width) = taskbar_layout::fit_visible(
             taskbar_rect.left,
             tray_left,
             widget_width,
-            tray_offset,
-            anchor_left,
-        ) - taskbar_rect.left;
-        native_interop::move_window(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
-        diagnose::log(format!(
-            "positioned embedded widget at x={x} y={} w={widget_width} h={widget_height}",
-            y - taskbar_rect.top
-        ));
-    } else {
-        // Topmost popup: screen coordinates
-        let x = compute_anchor_x(
-            taskbar_rect.left,
-            tray_left,
-            widget_width,
-            tray_offset,
-            anchor_left,
+            minimum_width,
+            desired,
+            anchor_left
+                || desired + widget_width / 2
+                    < taskbar_rect.left + (tray_left - taskbar_rect.left) / 2,
+            ranges,
+            sc(4),
         );
-        native_interop::move_window(hwnd, x, y, widget_width, widget_height);
-        diagnose::log(format!(
-            "positioned fallback widget at x={x} y={y} w={widget_width} h={widget_height}"
-        ));
+        (taskbar_layout::Placement::Ready(x), width)
+    };
+    let (previous, wants_taskbar) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        let previous = s.placement;
+        s.placement = placement;
+        (previous, s.widget_visible)
+    };
+    if !wants_taskbar {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    } else if let taskbar_layout::Placement::Ready(screen_x) = placement {
+        let screen_y = compute_anchor_y(anchor_top, anchor_height, widget_height);
+        let current = native_interop::get_window_rect_safe(hwnd);
+        if current.is_none_or(|r| {
+            r.left != screen_x
+                || r.top != screen_y
+                || r.right - r.left != widget_width
+                || r.bottom - r.top != widget_height
+        }) {
+            native_interop::move_window(
+                hwnd,
+                screen_x - taskbar_rect.left,
+                screen_y - taskbar_rect.top,
+                widget_width,
+                widget_height,
+            );
+        }
+        unsafe {
+            // Keep the child above sibling taskbar buttons, not above other apps.
+            // This matters when the taskbar is full and no unobstructed gap exists.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    if previous != placement {
+        diagnose::log(format!("taskbar placement={placement:?}"));
+        sync_tray_icons(hwnd);
     }
 }
 
@@ -3153,9 +3482,19 @@ unsafe extern "system" fn wnd_proc(
             render_layered();
             LRESULT(0)
         }
+        WM_APP_LAYOUT_UPDATED => {
+            position_at_taskbar();
+            render_layered();
+            LRESULT(0)
+        }
         WM_TIMER => {
             let timer_id = wparam.0;
             match timer_id {
+                native_interop::TIMER_LAYOUT_WATCH => {
+                    // Also expires a stale snapshot if Explorer's UIA provider stops replying.
+                    position_at_taskbar();
+                    render_layered();
+                }
                 TIMER_POLL => {
                     request_poll(SendHwnd::from_hwnd(hwnd), false);
                 }
@@ -3165,25 +3504,13 @@ unsafe extern "system" fn wnd_proc(
                     schedule_countdown_timer();
                 }
                 TIMER_TASKBAR_RETRY => {
-                    let attachment = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| (s.embedded, s.taskbar_index))
-                    };
-                    match attachment {
-                        Some((true, _)) | None => {
-                            let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
-                        }
-                        Some((false, index)) => {
-                            if attach_to_taskbar(hwnd, index) {
-                                let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
-                                position_at_taskbar();
-                                render_layered();
-                                diagnose::log("taskbar attached after startup retry");
-                            }
-                        }
-                    }
+                    // Explorer may create secondary taskbars after WM_DISPLAYCHANGE.
+                    refresh_taskbar_selection(hwnd);
+                    position_at_taskbar();
+                    render_layered();
                 }
                 TIMER_FRESHNESS => {
+                    position_at_taskbar();
                     update_display();
                     render_layered();
                 }
@@ -3256,91 +3583,16 @@ unsafe extern "system" fn wnd_proc(
             if is_dragging {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let move_target = {
-                    let mut state = lock_state();
-                    let s = match state.as_mut() {
-                        Some(s) => s,
-                        None => return LRESULT(0),
-                    };
-
-                    // Moving mouse left = positive delta = larger offset (further left)
-                    let delta = s.drag_start_mouse_x - pt.x;
-                    let mut new_offset = s.drag_start_offset + delta;
-
-                    // Clamp: offset >= 0 (can't go right of default)
-                    if new_offset < 0 {
-                        new_offset = 0;
-                    }
-
-                    let taskbar_hwnd = s.taskbar_hwnd;
-                    let embedded = s.embedded;
-                    let hwnd_val = s.hwnd.to_hwnd();
-
-                    // Clamp: don't go past left edge of taskbar
-                    if let Some(taskbar_hwnd) = taskbar_hwnd {
-                        if let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar_hwnd) {
-                            let mut tray_left = taskbar_rect.right;
-                            if let Some(tray_hwnd) =
-                                native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd")
-                            {
-                                if let Some(tray_rect) =
-                                    native_interop::get_window_rect_safe(tray_hwnd)
-                                {
-                                    tray_left = tray_rect.left;
-                                }
-                            }
-                            let widget_width = total_widget_width_for_state(s);
-                            let max_offset = (tray_left - taskbar_rect.left - widget_width).max(0);
-                            if new_offset > max_offset {
-                                new_offset = max_offset;
-                            }
-
-                            s.tray_offset = new_offset;
-
-                            let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-                            let anchor_top = taskbar_rect.top;
-                            let anchor_height = taskbar_height;
-                            let widget_height = sc(WIDGET_HEIGHT).min(taskbar_height);
-                            let y = compute_anchor_y(anchor_top, anchor_height, widget_height);
-                            let x = if embedded {
-                                tray_left - taskbar_rect.left - widget_width - new_offset
-                            } else {
-                                tray_left - widget_width - new_offset
-                            };
-                            Some((
-                                hwnd_val,
-                                embedded,
-                                x,
-                                y,
-                                taskbar_rect.top,
-                                widget_width,
-                                widget_height,
-                            ))
-                        } else {
-                            s.tray_offset = new_offset;
-                            None
-                        }
-                    } else {
-                        s.tray_offset = new_offset;
-                        None
-                    }
-                };
-
-                if let Some((hwnd_val, embedded, x, y, taskbar_top, widget_width, widget_height)) =
-                    move_target
                 {
-                    if embedded {
-                        native_interop::move_window(
-                            hwnd_val,
-                            x,
-                            y - taskbar_top,
-                            widget_width,
-                            widget_height,
-                        );
-                    } else {
-                        native_interop::move_window(hwnd_val, x, y, widget_width, widget_height);
+                    let mut state = lock_state();
+                    if let Some(s) = state.as_mut() {
+                        let delta = s.drag_start_mouse_x - pt.x;
+                        s.tray_offset = (s.drag_start_offset + delta).max(0);
                     }
                 }
+                // Dragging uses the same collision rules as automatic positioning.
+                position_at_taskbar();
+                render_layered();
             }
             LRESULT(0)
         }
@@ -3376,11 +3628,13 @@ unsafe extern "system" fn wnd_proc(
                                 s.tray_offset = new_offset;
                             }
                         }
-                        if attach_to_taskbar(hwnd, target_index) {
+                        if attach_to_taskbar(hwnd, target_taskbar, target_index) {
                             let mut state = lock_state();
                             if let Some(s) = state.as_mut() {
                                 s.monitor_device =
-                                    native_interop::taskbar_monitor_device(&target_taskbar);
+                                    native_interop::taskbar_displays(&[target_taskbar])
+                                        .first()
+                                        .map(|d| d.key.clone());
                             }
                             drop(state);
                             position_at_taskbar();
@@ -3388,6 +3642,8 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                position_at_taskbar();
+                render_layered();
                 save_state_settings();
             }
             LRESULT(0)
@@ -3446,6 +3702,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 2 => {
+                    EXIT_REQUESTED.store(true, Ordering::Relaxed);
                     let hook = {
                         let state = lock_state();
                         state.as_ref().and_then(|s| s.win_event_hook)
@@ -3460,40 +3717,41 @@ unsafe extern "system" fn wnd_proc(
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
                             s.tray_offset = 0;
-                            s.anchor_left = false;
                         }
                     }
                     save_state_settings();
                     position_at_taskbar();
                 }
-                IDM_ANCHOR_LEFT => {
+                IDM_ANCHOR_LEFT | IDM_ANCHOR_RIGHT => {
                     {
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
-                            s.anchor_left = !s.anchor_left;
+                            s.anchor_left = id == IDM_ANCHOR_LEFT;
+                            s.tray_offset = 0;
                         }
                     }
                     save_state_settings();
                     position_at_taskbar();
+                    render_layered();
                 }
                 id if (IDM_MONITOR_FIRST..IDM_MONITOR_FIRST + MAX_MONITOR_MENU_ITEMS as u16)
                     .contains(&id) =>
                 {
-                    let index = (id - IDM_MONITOR_FIRST) as usize;
-                    if let Some(taskbar) = native_interop::find_taskbars().get(index).copied() {
-                        if attach_to_taskbar(hwnd, index) {
-                            {
-                                let mut state = lock_state();
-                                if let Some(s) = state.as_mut() {
-                                    s.monitor_device =
-                                        native_interop::taskbar_monitor_device(&taskbar);
-                                    s.tray_offset = 0;
-                                }
-                            }
-                            save_state_settings();
-                            position_at_taskbar();
-                            render_layered();
+                    let key = MONITOR_MENU_TARGETS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get((id - IDM_MONITOR_FIRST) as usize)
+                        .cloned();
+                    if let Some(key) = key {
+                        if let Some(s) = lock_state().as_mut() {
+                            s.monitor_device = Some(key);
+                            s.tray_offset = 0;
+                            s.widget_visible = true;
                         }
+                        save_state_settings();
+                        refresh_taskbar_selection(hwnd);
+                        position_at_taskbar();
+                        render_layered();
                     }
                 }
                 IDM_START_WITH_WINDOWS => {
@@ -3567,6 +3825,10 @@ unsafe extern "system" fn wnd_proc(
                     sync_tray_icons(hwnd);
                 }
                 IDM_APPEARANCE_RECOMMENDED
+                | IDM_STYLE_MODERN
+                | IDM_STYLE_CLASSIC
+                | IDM_TRANSPARENT_BACKGROUND
+                | IDM_DETAILED
                 | IDM_APPEARANCE_RESET
                 | IDM_PALETTE_SYSTEM
                 | IDM_PALETTE_DARK
@@ -3581,8 +3843,15 @@ unsafe extern "system" fn wnd_proc(
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
                             match id {
+                                IDM_STYLE_MODERN => s.appearance.style = WidgetStyle::Modern,
+                                IDM_STYLE_CLASSIC => s.appearance.style = WidgetStyle::Classic,
+                                IDM_TRANSPARENT_BACKGROUND => {
+                                    s.appearance.transparent_background =
+                                        !s.appearance.transparent_background
+                                }
+                                IDM_DETAILED => s.appearance.detailed = !s.appearance.detailed,
                                 IDM_APPEARANCE_RECOMMENDED => {
-                                    s.appearance = Appearance::translucent_dark_taskbar()
+                                    s.appearance = s.appearance.with_dark_taskbar_preset()
                                 }
                                 IDM_APPEARANCE_RESET => s.appearance = Appearance::default(),
                                 IDM_PALETTE_SYSTEM => s.appearance.palette = Palette::System,
@@ -3733,6 +4002,10 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            EXIT_REQUESTED.store(true, Ordering::Relaxed);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
             let watch = {
                 let mut state = lock_state();
@@ -3748,7 +4021,11 @@ unsafe extern "system" fn wnd_proc(
                 native_interop::unhook_win_event(h);
             }
             tray_icon::remove_all(hwnd);
-            PostQuitMessage(0);
+            // Explorer can destroy its taskbar's child on unplug/recreation.
+            // Keep this thread/process alive for the independent recovery watchdog.
+            if EXIT_REQUESTED.load(Ordering::Relaxed) {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -3773,6 +4050,198 @@ unsafe fn append_appearance_submenu(parent: HMENU, child: HMENU, label: &str) {
         child.0 as usize,
         PCWSTR::from_raw(wide.as_ptr()),
     );
+}
+
+unsafe fn build_appearance_menu(appearance: Appearance, chinese: bool) -> HMENU {
+    let menu = CreatePopupMenu().unwrap();
+    let layout_menu = CreatePopupMenu().unwrap();
+    for (id, selected, label) in [
+        (
+            IDM_STYLE_MODERN,
+            appearance.style == WidgetStyle::Modern,
+            if chinese {
+                "新样式：文字在上、细进度条在下（含重置时间）"
+            } else {
+                "New: text above thin bars (with reset time)"
+            },
+        ),
+        (
+            IDM_STYLE_CLASSIC,
+            appearance.style == WidgetStyle::Classic,
+            if chinese {
+                "旧样式：进度条与文字并排"
+            } else {
+                "Classic: bars beside text"
+            },
+        ),
+    ] {
+        append_appearance_choice(layout_menu, id, selected, label);
+    }
+    append_appearance_submenu(
+        menu,
+        layout_menu,
+        if chinese {
+            "界面样式"
+        } else {
+            "Widget style"
+        },
+    );
+
+    let palette_menu = CreatePopupMenu().unwrap();
+    for (id, palette, label) in [
+        (
+            IDM_PALETTE_SYSTEM,
+            Palette::System,
+            if chinese {
+                "跟随系统"
+            } else {
+                "Follow system"
+            },
+        ),
+        (
+            IDM_PALETTE_DARK,
+            Palette::HighContrastDark,
+            if chinese {
+                "高对比深色"
+            } else {
+                "High contrast dark"
+            },
+        ),
+        (
+            IDM_PALETTE_LIGHT,
+            Palette::HighContrastLight,
+            if chinese {
+                "高对比浅色"
+            } else {
+                "High contrast light"
+            },
+        ),
+    ] {
+        append_appearance_choice(palette_menu, id, appearance.palette == palette, label);
+    }
+    append_appearance_submenu(menu, palette_menu, if chinese { "配色" } else { "Colors" });
+    append_appearance_choice(
+        menu,
+        IDM_TRANSPARENT_BACKGROUND,
+        appearance.transparent_background,
+        if chinese {
+            "完全透明背景（优先于配色背景）"
+        } else {
+            "Fully transparent background (overrides palette background)"
+        },
+    );
+
+    let font_menu = CreatePopupMenu().unwrap();
+    append_appearance_choice(
+        font_menu,
+        IDM_FONT_STANDARD,
+        appearance.font_size == FontSize::Standard,
+        if chinese { "标准" } else { "Standard" },
+    );
+    append_appearance_choice(
+        font_menu,
+        IDM_FONT_LARGE,
+        appearance.font_size == FontSize::Large,
+        if chinese { "较大" } else { "Larger" },
+    );
+    append_appearance_submenu(
+        menu,
+        font_menu,
+        if chinese { "文字大小" } else { "Text size" },
+    );
+
+    if appearance.style == WidgetStyle::Classic {
+        let classic_menu = CreatePopupMenu().unwrap();
+        append_appearance_choice(
+            classic_menu,
+            IDM_DETAILED,
+            appearance.detailed,
+            if chinese {
+                "完整显示（含重置时间）"
+            } else {
+                "Detailed display (include reset time)"
+            },
+        );
+        let style_menu = CreatePopupMenu().unwrap();
+        append_appearance_choice(
+            style_menu,
+            IDM_BAR_CONTINUOUS,
+            appearance.bar_style == BarStyle::Continuous,
+            if chinese {
+                "连续圆角"
+            } else {
+                "Continuous rounded"
+            },
+        );
+        append_appearance_choice(
+            style_menu,
+            IDM_BAR_SEGMENTED,
+            appearance.bar_style == BarStyle::Segmented,
+            if chinese { "分段" } else { "Segmented" },
+        );
+        append_appearance_submenu(
+            classic_menu,
+            style_menu,
+            if chinese {
+                "进度条样式"
+            } else {
+                "Bar style"
+            },
+        );
+        let thickness_menu = CreatePopupMenu().unwrap();
+        append_appearance_choice(
+            thickness_menu,
+            IDM_BAR_STANDARD,
+            appearance.bar_thickness == BarThickness::Standard,
+            if chinese { "标准" } else { "Standard" },
+        );
+        append_appearance_choice(
+            thickness_menu,
+            IDM_BAR_SLIM,
+            appearance.bar_thickness == BarThickness::Slim,
+            if chinese { "细" } else { "Slim" },
+        );
+        append_appearance_submenu(
+            classic_menu,
+            thickness_menu,
+            if chinese {
+                "进度条粗细"
+            } else {
+                "Bar thickness"
+            },
+        );
+        append_appearance_submenu(
+            menu,
+            classic_menu,
+            if chinese {
+                "旧样式选项（正常宽度时生效）"
+            } else {
+                "Classic options (at normal width)"
+            },
+        );
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_appearance_choice(
+        menu,
+        IDM_APPEARANCE_RECOMMENDED,
+        false,
+        if chinese {
+            "应用深色任务栏预设（保留样式和透明背景）"
+        } else {
+            "Apply dark taskbar preset (keep layout and transparency)"
+        },
+    );
+    append_appearance_choice(
+        menu,
+        IDM_APPEARANCE_RESET,
+        false,
+        if chinese {
+            "恢复默认外观（含样式和背景）"
+        } else {
+            "Reset appearance (including layout and background)"
+        },
+    );
+    menu
 }
 
 fn show_context_menu(hwnd: HWND) {
@@ -3834,6 +4303,36 @@ fn show_context_menu(hwnd: HWND) {
         };
 
         let menu = CreatePopupMenu().unwrap();
+        let hidden_reason = {
+            let state = lock_state();
+            state.as_ref().and_then(|s| {
+                if !s.widget_visible {
+                    return None;
+                }
+                let chinese = s.language == LanguageId::SimplifiedChinese;
+                if s.waiting_for_taskbar {
+                    Some(if chinese {
+                        "等待所选显示器的任务栏就绪"
+                    } else {
+                        "Waiting for the selected taskbar"
+                    })
+                } else {
+                    match s.placement {
+                        taskbar_layout::Placement::AwaitingLayout => Some(if chinese {
+                            "等待首次任务栏布局检测"
+                        } else {
+                            "Waiting for initial taskbar layout"
+                        }),
+                        taskbar_layout::Placement::Ready(_) => None,
+                    }
+                }
+            })
+        };
+        if let Some(reason) = hidden_reason {
+            let reason = native_interop::wide_str(reason);
+            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(reason.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
 
         let refresh_str = native_interop::wide_str(strings.refresh);
         let _ = AppendMenuW(
@@ -3992,137 +4491,7 @@ fn show_context_menu(hwnd: HWND) {
         );
 
         let chinese = language == LanguageId::SimplifiedChinese;
-        let appearance_menu = CreatePopupMenu().unwrap();
-        append_appearance_choice(
-            appearance_menu,
-            IDM_APPEARANCE_RECOMMENDED,
-            appearance == Appearance::translucent_dark_taskbar(),
-            if chinese {
-                "推荐：半透明深色任务栏"
-            } else {
-                "Recommended: translucent dark taskbar"
-            },
-        );
-        append_appearance_choice(
-            appearance_menu,
-            IDM_APPEARANCE_RESET,
-            appearance == Appearance::default(),
-            if chinese {
-                "恢复默认外观"
-            } else {
-                "Reset appearance"
-            },
-        );
-        let _ = AppendMenuW(appearance_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let palette_menu = CreatePopupMenu().unwrap();
-        append_appearance_choice(
-            palette_menu,
-            IDM_PALETTE_SYSTEM,
-            appearance.palette == Palette::System,
-            if chinese {
-                "跟随系统"
-            } else {
-                "Follow system"
-            },
-        );
-        append_appearance_choice(
-            palette_menu,
-            IDM_PALETTE_DARK,
-            appearance.palette == Palette::HighContrastDark,
-            if chinese {
-                "高对比深色"
-            } else {
-                "High contrast dark"
-            },
-        );
-        append_appearance_choice(
-            palette_menu,
-            IDM_PALETTE_LIGHT,
-            appearance.palette == Palette::HighContrastLight,
-            if chinese {
-                "高对比浅色"
-            } else {
-                "High contrast light"
-            },
-        );
-        append_appearance_submenu(
-            appearance_menu,
-            palette_menu,
-            if chinese {
-                "文字与颜色"
-            } else {
-                "Text and colors"
-            },
-        );
-
-        let style_menu = CreatePopupMenu().unwrap();
-        append_appearance_choice(
-            style_menu,
-            IDM_BAR_CONTINUOUS,
-            appearance.bar_style == BarStyle::Continuous,
-            if chinese {
-                "连续圆角"
-            } else {
-                "Continuous rounded"
-            },
-        );
-        append_appearance_choice(
-            style_menu,
-            IDM_BAR_SEGMENTED,
-            appearance.bar_style == BarStyle::Segmented,
-            if chinese { "分段" } else { "Segmented" },
-        );
-        append_appearance_submenu(
-            appearance_menu,
-            style_menu,
-            if chinese {
-                "进度条样式"
-            } else {
-                "Bar style"
-            },
-        );
-
-        let thickness_menu = CreatePopupMenu().unwrap();
-        append_appearance_choice(
-            thickness_menu,
-            IDM_BAR_STANDARD,
-            appearance.bar_thickness == BarThickness::Standard,
-            if chinese { "标准" } else { "Standard" },
-        );
-        append_appearance_choice(
-            thickness_menu,
-            IDM_BAR_SLIM,
-            appearance.bar_thickness == BarThickness::Slim,
-            if chinese { "细" } else { "Slim" },
-        );
-        append_appearance_submenu(
-            appearance_menu,
-            thickness_menu,
-            if chinese {
-                "进度条粗细"
-            } else {
-                "Bar thickness"
-            },
-        );
-
-        let font_menu = CreatePopupMenu().unwrap();
-        append_appearance_choice(
-            font_menu,
-            IDM_FONT_STANDARD,
-            appearance.font_size == FontSize::Standard,
-            if chinese { "标准" } else { "Standard" },
-        );
-        append_appearance_choice(
-            font_menu,
-            IDM_FONT_LARGE,
-            appearance.font_size == FontSize::Large,
-            if chinese { "较大" } else { "Larger" },
-        );
-        append_appearance_submenu(
-            appearance_menu,
-            font_menu,
-            if chinese { "文字大小" } else { "Text size" },
-        );
+        let appearance_menu = build_appearance_menu(appearance, chinese);
         append_appearance_submenu(
             menu,
             appearance_menu,
@@ -4197,7 +4566,6 @@ fn show_context_menu(hwnd: HWND) {
 
         // Settings submenu
         let settings_menu = CreatePopupMenu().unwrap();
-
         let startup_str = native_interop::wide_str(strings.start_with_windows);
         let startup_flags = if is_startup_enabled() {
             MF_CHECKED
@@ -4212,22 +4580,53 @@ fn show_context_menu(hwnd: HWND) {
         );
 
         let anchored = lock_state().as_ref().is_some_and(|s| s.anchor_left);
-        let left_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-            "固定在任务栏最左侧"
-        } else {
-            "Pin to the left edge of the taskbar"
-        });
-        let _ = AppendMenuW(
-            settings_menu,
-            if anchored {
-                MF_CHECKED
+        let position_menu = CreatePopupMenu().unwrap();
+        append_appearance_choice(
+            position_menu,
+            IDM_ANCHOR_LEFT,
+            anchored,
+            if chinese {
+                "任务栏左侧"
             } else {
-                MENU_ITEM_FLAGS(0)
+                "Left side of taskbar"
             },
-            IDM_ANCHOR_LEFT as usize,
-            PCWSTR::from_raw(left_label.as_ptr()),
         );
-        let reset_pos_str = native_interop::wide_str(strings.reset_position);
+        append_appearance_choice(
+            position_menu,
+            IDM_ANCHOR_RIGHT,
+            !anchored,
+            if chinese {
+                "任务栏右侧（托盘旁）"
+            } else {
+                "Right side of taskbar (beside tray)"
+            },
+        );
+        let _ = CheckMenuRadioItem(
+            position_menu,
+            IDM_ANCHOR_LEFT as u32,
+            IDM_ANCHOR_RIGHT as u32,
+            if anchored {
+                IDM_ANCHOR_LEFT
+            } else {
+                IDM_ANCHOR_RIGHT
+            } as u32,
+            MF_BYCOMMAND.0,
+        );
+        append_appearance_submenu(
+            settings_menu,
+            position_menu,
+            if chinese {
+                "任务栏位置"
+            } else {
+                "Taskbar position"
+            },
+        );
+        let reset_pos_label = if chinese {
+            format!("{}（保留左右侧）", strings.reset_position)
+        } else {
+            format!("{} (keep selected side)", strings.reset_position)
+        };
+        let reset_pos_str = native_interop::wide_str(&reset_pos_label);
         let _ = AppendMenuW(
             settings_menu,
             MENU_ITEM_FLAGS(0),
@@ -4236,46 +4635,84 @@ fn show_context_menu(hwnd: HWND) {
         );
 
         let taskbars = native_interop::find_taskbars();
-        if taskbars.len() > 1 {
-            let selected_taskbar = {
-                let state = lock_state();
-                state.as_ref().and_then(|s| s.taskbar_hwnd)
-            };
-            let monitor_menu = CreatePopupMenu().unwrap();
-            for (index, taskbar) in taskbars.iter().take(MAX_MONITOR_MENU_ITEMS).enumerate() {
-                let device = native_interop::taskbar_monitor_device(taskbar)
-                    .unwrap_or_else(|| format!("{}", index + 1));
-                let label = if language == LanguageId::SimplifiedChinese {
-                    format!("显示器 {} ({device})", index + 1)
-                } else {
-                    format!("Display {} ({device})", index + 1)
-                };
-                let wide = native_interop::wide_str(&label);
-                let flags = if selected_taskbar == Some(taskbar.hwnd) {
-                    MF_CHECKED
-                } else {
-                    MENU_ITEM_FLAGS(0)
-                };
-                let _ = AppendMenuW(
-                    monitor_menu,
-                    flags,
-                    (IDM_MONITOR_FIRST as usize) + index,
-                    PCWSTR::from_raw(wide.as_ptr()),
-                );
-            }
-            let label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-                "显示器"
+        let displays = native_interop::taskbar_displays(&taskbars);
+        let preferred = lock_state().as_ref().and_then(|s| s.monitor_device.clone());
+        *MONITOR_MENU_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = displays
+            .iter()
+            .take(MAX_MONITOR_MENU_ITEMS)
+            .map(|d| d.key.clone())
+            .collect();
+        let monitor_menu = CreatePopupMenu().unwrap();
+        if preferred.as_ref().is_some_and(|key| {
+            !displays
+                .iter()
+                .any(|d| d.key.eq_ignore_ascii_case(key) || d.gdi_name.eq_ignore_ascii_case(key))
+        }) {
+            let hint = native_interop::wide_str(if chinese {
+                "原显示器暂不可用，恢复后自动返回"
             } else {
-                "Display"
+                "Preferred display unavailable; will return when restored"
             });
-            let _ = AppendMenuW(
-                settings_menu,
-                MF_POPUP,
-                monitor_menu.0 as usize,
-                PCWSTR::from_raw(label.as_ptr()),
+            let _ = AppendMenuW(monitor_menu, MF_GRAYED, 0, PCWSTR(hint.as_ptr()));
+        }
+        for (index, (taskbar, display)) in taskbars
+            .iter()
+            .zip(&displays)
+            .take(MAX_MONITOR_MENU_ITEMS)
+            .enumerate()
+        {
+            let monitor = MonitorFromPoint(
+                POINT {
+                    x: taskbar.rect.left + (taskbar.rect.right - taskbar.rect.left) / 2,
+                    y: taskbar.rect.top + (taskbar.rect.bottom - taskbar.rect.top) / 2,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            let number = display.gdi_name.rsplit("DISPLAY").next().unwrap_or("");
+            let label = format!(
+                "{} {number} · {} · {}×{}{}",
+                if chinese { "显示器" } else { "Display" },
+                display.name,
+                info.rcMonitor.right - info.rcMonitor.left,
+                info.rcMonitor.bottom - info.rcMonitor.top,
+                if taskbar.is_primary {
+                    if chinese {
+                        "（主显示器）"
+                    } else {
+                        " (primary)"
+                    }
+                } else {
+                    ""
+                }
+            );
+            let selected = preferred.as_ref().is_some_and(|key| {
+                display.key.eq_ignore_ascii_case(key) || display.gdi_name.eq_ignore_ascii_case(key)
+            });
+            append_appearance_choice(
+                monitor_menu,
+                IDM_MONITOR_FIRST + index as u16,
+                selected,
+                &label,
             );
         }
-
+        let label = native_interop::wide_str(if chinese {
+            "任务栏所在显示器"
+        } else {
+            "Taskbar display"
+        });
+        let _ = AppendMenuW(
+            settings_menu,
+            MF_POPUP,
+            monitor_menu.0 as usize,
+            PCWSTR(label.as_ptr()),
+        );
         let language_menu = CreatePopupMenu().unwrap();
         let system_label = native_interop::wide_str(strings.system_default);
         let system_flags = if language_override.is_none() {
@@ -4354,19 +4791,12 @@ fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(settings_label.as_ptr()),
         );
 
-        let widget_label = native_interop::wide_str(strings.show_widget);
-        let widget_flags = if widget_visible {
-            MF_CHECKED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        };
-        let _ = AppendMenuW(
+        append_appearance_choice(
             menu,
-            widget_flags,
-            tray_icon::IDM_TOGGLE_WIDGET as usize,
-            PCWSTR::from_raw(widget_label.as_ptr()),
+            tray_icon::IDM_TOGGLE_WIDGET,
+            widget_visible,
+            strings.show_widget,
         );
-
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let exit_str = native_interop::wide_str(strings.exit);
@@ -4524,7 +4954,7 @@ fn draw_row(
     text_width: i32,
 ) {
     let active_models = active_model_count(show_claude_code, show_codex, show_antigravity);
-    let segment_count = row_bar_segment_count(active_models);
+    let segment_count = row_bar_segment_count(active_models, appearance);
     let use_model_text_colors = active_models > 1 && appearance.palette == Palette::System;
     let is_dark = appearance.is_dark(is_dark);
     let claude_value_color = if use_model_text_colors {
@@ -4571,12 +5001,12 @@ fn draw_row(
                 is_dark,
                 appearance,
             );
-            model_x += model_usage_width(segment_count, text_width) + sc(MODEL_RIGHT_MARGIN);
+            model_x += model_usage_width(segment_count, text_width, true) + sc(MODEL_RIGHT_MARGIN);
         }
         if show_codex {
             draw_usage_bar(
                 hdc,
-                model_x + sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN),
+                model_x,
                 y,
                 segment_count,
                 codex_percent,
@@ -4588,12 +5018,12 @@ fn draw_row(
                 is_dark,
                 appearance,
             );
-            model_x += model_usage_width(segment_count, text_width) + sc(MODEL_RIGHT_MARGIN);
+            model_x += model_usage_width(segment_count, text_width, false) + sc(MODEL_RIGHT_MARGIN);
         }
         if show_antigravity {
             draw_usage_bar(
                 hdc,
-                model_x + sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN),
+                model_x,
                 y,
                 segment_count,
                 antigravity_percent,
@@ -4609,9 +5039,96 @@ fn draw_row(
     }
 }
 
-fn model_usage_width(segment_count: i32, text_width: i32) -> i32 {
-    sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
-        + (sc(SEGMENT_W) + sc(SEGMENT_GAP)) * segment_count
+/// Keep reset values by shortening redundant words first, then row labels.
+/// Text selection uses the actual font metrics rather than fixed width cutoffs.
+unsafe fn paint_squeezed(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    language: LanguageId,
+    appearance: Appearance,
+    text_color: &Color,
+    track: &Color,
+    services: &[(bool, f64, &str, f64, &str, Color)],
+    session: bool,
+    weekly: bool,
+) {
+    let count = services.iter().filter(|s| s.0).count().max(1) as i32;
+    let rows = session as i32 + weekly as i32;
+    let font = create_widget_font(appearance);
+    let old_font = SelectObject(hdc, font);
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let mut column = 0;
+    for &(enabled, session_pct, session_text, weekly_pct, weekly_text, color) in services {
+        if !enabled {
+            continue;
+        }
+        let left = width * column / count;
+        column += 1;
+        let right = width * column / count;
+        let mut row = 0;
+        for (visible, pct, text, label) in [
+            (session, session_pct, session_text, "5h"),
+            (weekly, weekly_pct, weekly_text, "7d"),
+        ] {
+            if !visible {
+                continue;
+            }
+            let top = height * row / rows.max(1);
+            row += 1;
+            let bottom = height * row / rows.max(1);
+            let inset = sc(2).min(((right - left - 1) / 2).max(0));
+            let bar_height = sc(3).min((bottom - top).max(1));
+            let rect = RECT {
+                left: left + inset,
+                right: (right - inset).max(left + inset + 1),
+                top: bottom - bar_height - sc(2).min((bottom - top - bar_height).max(0)),
+                bottom: bottom - sc(2).min((bottom - top - bar_height).max(0)),
+            };
+            draw_rounded_rect(hdc, &rect, track, sc(1));
+            fill_rounded_bar(
+                hdc,
+                &rect,
+                usage_bar_fill_percentage(pct, text) / 100.0,
+                &color,
+                sc(1),
+            );
+            if right - left >= sc(36) && bottom - top >= appearance.row_height() {
+                let value = fit_row_text(hdc, label, text, right - left - inset * 2);
+                let mut wide: Vec<u16> = value.encode_utf16().collect();
+                let mut text_rect = RECT {
+                    left: left + inset,
+                    right: right - inset,
+                    top,
+                    bottom: rect.top,
+                };
+                let _ = SetTextColor(
+                    hdc,
+                    COLORREF(if language == LanguageId::SimplifiedChinese {
+                        color.to_colorref()
+                    } else {
+                        text_color.to_colorref()
+                    }),
+                );
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut text_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+    SelectObject(hdc, old_font);
+    let _ = DeleteObject(font);
+}
+
+fn model_usage_width(segment_count: i32, text_width: i32, show_icon: bool) -> i32 {
+    (if show_icon {
+        sc(provider_icons::SIZE + provider_icons::RIGHT_MARGIN)
+    } else {
+        0
+    }) + (sc(SEGMENT_W) + sc(SEGMENT_GAP)) * segment_count
         - sc(SEGMENT_GAP)
         + sc(BAR_RIGHT_MARGIN)
         + text_width
@@ -4678,7 +5195,11 @@ fn draw_usage_bar(
         y,
         appearance.row_height(),
         text_width,
-        text,
+        if appearance.detailed {
+            text
+        } else {
+            quota_text::compact_value(text)
+        },
         text_color,
         &reset_text_color(appearance, is_dark),
         appearance.font_px(),
@@ -4735,6 +5256,374 @@ mod tests {
     use super::*;
 
     #[test]
+    fn squeezed_bars_render_with_zero_alpha_background_and_saved_preference() {
+        let appearance = Appearance {
+            transparent_background: true,
+            ..Appearance::default()
+        };
+        let restored: Appearance =
+            serde_json::from_str(&serde_json::to_string(&appearance).unwrap()).unwrap();
+        assert!(restored.transparent_background);
+        let legacy: Appearance = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.transparent_background);
+        unsafe {
+            for width in [16, 40, 90, 156, 180] {
+                for multiple in [false, true] {
+                    let dc = CreateCompatibleDC(None);
+                    let info = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: 40,
+                            biWidth: width,
+                            biHeight: -46,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bits = std::ptr::null_mut();
+                    let bitmap =
+                        CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                    let old = SelectObject(dc, bitmap);
+                    std::slice::from_raw_parts_mut(bits as *mut u32, (width * 46) as usize)
+                        .fill(0x00202020);
+                    let green = Color::from_hex("#34D399");
+                    paint_squeezed(
+                        dc,
+                        width,
+                        46,
+                        LanguageId::SimplifiedChinese,
+                        appearance,
+                        &green,
+                        &Color::from_hex("#444444"),
+                        &[
+                            (true, 65.0, "65% 23:59重置", 35.0, "35% 12/31重置", green),
+                            (multiple, 25.0, "25%", 75.0, "75%", green),
+                            (multiple, 50.0, "50%", 10.0, "10%", green),
+                        ],
+                        true,
+                        true,
+                    );
+                    finalize_layered_pixels(bits as *mut u32, (width * 46) as usize, 0x202020, 0);
+                    let pixels =
+                        std::slice::from_raw_parts(bits as *const u32, (width * 46) as usize);
+                    assert!(
+                        pixels.iter().any(|&p| p == 0),
+                        "background must be fully transparent"
+                    );
+                    assert!(
+                        pixels.iter().any(|&p| p >> 24 == 255),
+                        "progress must remain visible"
+                    );
+                    assert!(pixels[..(width * 23) as usize]
+                        .iter()
+                        .any(|&p| p >> 24 == 255));
+                    assert!(pixels[(width * 23) as usize..]
+                        .iter()
+                        .any(|&p| p >> 24 == 255));
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bitmap);
+                    let _ = DeleteDC(dc);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "samples the live widget for ten seconds without changing desktop state"]
+    fn live_widget_stays_visible_inside_selected_taskbar() {
+        unsafe extern "system" fn child(hwnd: HWND, param: LPARAM) -> BOOL {
+            let mut name = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, &mut name) };
+            if String::from_utf16_lossy(&name[..len.max(0) as usize]) == "CodexUsage" {
+                let observations = unsafe { &mut *(param.0 as *mut Vec<(bool, Option<RECT>)>) };
+                observations.push((
+                    unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                    native_interop::get_window_rect_safe(hwnd),
+                ));
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut samples = 0;
+            for _ in 0..20 {
+                let taskbars = native_interop::find_taskbars();
+                let mut found = false;
+                for taskbar in taskbars {
+                    let mut observations: Vec<(bool, Option<RECT>)> = Vec::new();
+                    let _ = EnumChildWindows(
+                        taskbar.hwnd,
+                        Some(child),
+                        LPARAM(&mut observations as *mut _ as isize),
+                    );
+                    for (visible, rect) in observations {
+                        let rect = rect.expect("widget rectangle must exist");
+                        assert!(visible, "widget became hidden during live sampling");
+                        assert!(
+                            rect.left >= taskbar.rect.left
+                                && rect.right <= taskbar.rect.right
+                                && rect.top >= taskbar.rect.top
+                                && rect.bottom <= taskbar.rect.bottom,
+                            "widget must stay completely inside its taskbar: {rect:?}"
+                        );
+                        found = true;
+                        samples += 1;
+                    }
+                }
+                assert!(found, "live widget not attached to a taskbar");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            println!("live visible samples={samples}; widget remained inside the selected taskbar");
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    #[test]
+    fn queued_gdi_drawing_cannot_erase_layered_alpha() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40,
+                    biWidth: 32,
+                    biHeight: -32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, bitmap);
+            let brush = CreateSolidBrush(COLORREF(0x0044aa11));
+            let old_brush = SelectObject(dc, brush);
+            let batch = GdiSetBatchLimit(1000);
+            let _ = PatBlt(dc, 0, 0, 32, 32, PATCOPY);
+            finalize_layered_pixels(bits as *mut u32, 1024, 0, 1);
+            let _ = GdiFlush();
+            let opaque = std::slice::from_raw_parts(bits as *const u32, 1024)
+                .iter()
+                .filter(|&&p| p >> 24 == 255)
+                .count();
+            GdiSetBatchLimit(batch);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old);
+            let _ = DeleteObject(brush);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            assert_eq!(
+                opaque, 1024,
+                "queued GDI operations erased the widget's alpha after rendering"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only inspection of the live widget and Explorer layout"]
+    fn live_placement_probe() {
+        unsafe extern "system" fn child(hwnd: HWND, _: LPARAM) -> BOOL {
+            let mut name = [0u16; 128];
+            let len = unsafe { GetClassNameW(hwnd, &mut name) };
+            if String::from_utf16_lossy(&name[..len.max(0) as usize]) == "CodexUsage" {
+                let rect = native_interop::get_window_rect_safe(hwnd);
+                if let Some(rect) = rect {
+                    let hit = unsafe {
+                        WindowFromPoint(POINT {
+                            x: (rect.left + rect.right) / 2,
+                            y: (rect.top + rect.bottom) / 2,
+                        })
+                    };
+                    let count = unsafe { GetClassNameW(hit, &mut name) };
+                    println!(
+                        "window at widget center={hit:?} class={}",
+                        String::from_utf16_lossy(&name[..count.max(0) as usize])
+                    );
+                }
+                println!("widget hwnd={hwnd:?} visible={} rect={rect:?} dpi={} awareness={:?} style={:x} ex={:x}",
+                    unsafe { IsWindowVisible(hwnd) }.as_bool(), unsafe { GetDpiForWindow(hwnd) },
+                    unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)) },
+                    unsafe { GetWindowLongW(hwnd, GWL_STYLE) }, unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) });
+                if let Ok(prev) = unsafe { GetWindow(hwnd, GW_HWNDPREV) } {
+                    let count = unsafe { GetClassNameW(prev, &mut name) };
+                    println!(
+                        "sibling above widget: {}",
+                        String::from_utf16_lossy(&name[..count.max(0) as usize])
+                    );
+                }
+            }
+            BOOL(1)
+        }
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let settings: SettingsFile =
+                serde_json::from_str(&std::fs::read_to_string(settings_path()).unwrap()).unwrap();
+            let taskbars = native_interop::find_taskbars();
+            let displays = native_interop::taskbar_displays(&taskbars);
+            println!(
+                "configured visible={} anchor_left={} detailed={}",
+                settings.widget_visible, settings.anchor_left, settings.appearance.detailed
+            );
+            for (taskbar, display) in taskbars.iter().zip(displays.iter()) {
+                println!(
+                    "display={} selected={} taskbar={:?}",
+                    display.name,
+                    settings
+                        .monitor_device
+                        .as_ref()
+                        .is_some_and(|key| key.eq_ignore_ascii_case(&display.key)),
+                    taskbar.rect
+                );
+                let _ = EnumChildWindows(taskbar.hwnd, Some(child), LPARAM(0));
+            }
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    #[test]
+    fn modern_normal_width_fits_percent_and_reset_without_classic_details_toggle() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            for font_size in [FontSize::Standard, FontSize::Large] {
+                let appearance = Appearance {
+                    font_size,
+                    ..Appearance::default()
+                };
+                let width = total_widget_width_for(1, LanguageId::SimplifiedChinese, appearance);
+                assert_eq!(
+                    width,
+                    total_widget_width_for(
+                        1,
+                        LanguageId::SimplifiedChinese,
+                        Appearance {
+                            detailed: true,
+                            ..appearance
+                        }
+                    )
+                );
+                let font = create_widget_font(appearance);
+                let old = SelectObject(dc, font);
+                for text in ["5h 100%  23:59重置 *", "7d 100%  12/31重置 *"] {
+                    let wide: Vec<u16> = text.encode_utf16().collect();
+                    let mut size = windows::Win32::Foundation::SIZE::default();
+                    assert!(GetTextExtentPoint32W(dc, &wide, &mut size).as_bool());
+                    assert!(size.cx <= width - sc(4), "{text}: {} > {width}", size.cx);
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(font);
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn crowded_edges_keep_readable_reset_values_in_both_font_sizes() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            for font_size in [FontSize::Standard, FontSize::Large] {
+                let appearance = Appearance {
+                    font_size,
+                    ..Appearance::default()
+                };
+                let font = create_widget_font(appearance);
+                let old = SelectObject(dc, font);
+                for language in LanguageId::ALL {
+                    let minimum = minimum_widget_width_for(1, language, appearance);
+                    let preferred = total_widget_width_for(1, language, appearance);
+                    assert!(
+                        minimum <= preferred,
+                        "{language:?}: {minimum} > {preferred}"
+                    );
+                    for on_left in [true, false] {
+                        let (x, width) = taskbar_layout::fit_visible(
+                            0,
+                            4000,
+                            preferred,
+                            minimum,
+                            if on_left { 0 } else { 4000 - preferred },
+                            on_left,
+                            &[(0, 4000)],
+                            sc(4),
+                        );
+                        assert!(width >= minimum);
+                        assert_eq!(
+                            if on_left { x } else { x + width },
+                            if on_left { 0 } else { 4000 }
+                        );
+                        for reset in usage_layout_samples(language).1 {
+                            let text = format!("100% {reset}");
+                            let selected = fit_row_text(dc, "5h", &text, width - sc(4));
+                            assert!(
+                                selected.contains("100%") && selected.ends_with('*'),
+                                "{language:?}: {selected}"
+                            );
+                            assert!(row_text_width(dc, &selected) <= width - sc(4));
+                            if language == LanguageId::SimplifiedChinese {
+                                assert!(selected.contains("23:59") || selected.contains("12/31"));
+                            }
+                        }
+                    }
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(font);
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn styles_migrate_and_classic_compact_display_saves_space() {
+        let legacy: Appearance = serde_json::from_str(r#"{"font_size":"standard"}"#).unwrap();
+        assert!(!legacy.detailed);
+        assert_eq!(legacy.style, WidgetStyle::Modern);
+        let legacy = Appearance {
+            style: WidgetStyle::Classic,
+            ..legacy
+        };
+        for language in LanguageId::ALL {
+            for count in 1..=3 {
+                let compact = total_widget_width_for(count, language, legacy);
+                let detailed = total_widget_width_for(
+                    count,
+                    language,
+                    Appearance {
+                        detailed: true,
+                        ..legacy
+                    },
+                );
+                assert!(
+                    compact * 100 <= detailed * 65,
+                    "{language:?}: {compact} vs {detailed}"
+                );
+            }
+        }
+        let compact = total_widget_width_for(1, LanguageId::SimplifiedChinese, legacy);
+        let detailed = total_widget_width_for(
+            1,
+            LanguageId::SimplifiedChinese,
+            Appearance {
+                detailed: true,
+                ..legacy
+            },
+        );
+        println!("Chinese single-provider width: compact={compact}, detailed={detailed}");
+        let settings = SettingsFile {
+            widget_visible: false,
+            appearance: Appearance {
+                detailed: true,
+                ..legacy
+            },
+            ..SettingsFile::default()
+        };
+        let restored: SettingsFile =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(!restored.widget_visible);
+        assert!(restored.appearance.detailed);
+        assert_eq!(restored.appearance.style, WidgetStyle::Classic);
+    }
+
+    #[test]
     fn unavailable_quota_has_no_bar_fill() {
         assert_eq!(usage_bar_fill_percentage(100.0, "--"), 0.0);
         assert_eq!(usage_bar_fill_percentage(61.0, "剩余61%"), 61.0);
@@ -4764,6 +5653,7 @@ mod tests {
                     let appearance = Appearance {
                         palette,
                         font_size,
+                        detailed: true,
                         ..Appearance::default()
                     };
                     let (label_width, text_width) = usage_layout_widths(language, appearance);
@@ -4838,6 +5728,91 @@ mod tests {
   "show_antigravity": false
 }}"#
         )
+    }
+
+    #[test]
+    fn appearance_menu_only_exposes_applicable_options_and_matches_saved_checks() {
+        unsafe fn entries(menu: HMENU, output: &mut Vec<(u32, bool)>) {
+            for index in 0..GetMenuItemCount(menu) {
+                let child = GetSubMenu(menu, index);
+                if !child.is_invalid() {
+                    entries(child, output);
+                } else {
+                    let id = GetMenuItemID(menu, index);
+                    if id != 0 && id != u32::MAX {
+                        let state = GetMenuState(menu, index as u32, MF_BYPOSITION);
+                        output.push((id, state & MF_CHECKED.0 != 0));
+                    }
+                }
+            }
+        }
+        for chinese in [false, true] {
+            for style in [WidgetStyle::Modern, WidgetStyle::Classic] {
+                let appearance = Appearance {
+                    style,
+                    transparent_background: true,
+                    detailed: true,
+                    font_size: FontSize::Large,
+                    bar_style: BarStyle::Continuous,
+                    bar_thickness: BarThickness::Slim,
+                    ..Appearance::default()
+                };
+                unsafe {
+                    let menu = build_appearance_menu(appearance, chinese);
+                    let mut items = Vec::new();
+                    entries(menu, &mut items);
+                    DestroyMenu(menu).unwrap();
+                    let ids: std::collections::HashSet<_> = items.iter().map(|i| i.0).collect();
+                    assert_eq!(ids.len(), items.len(), "duplicate appearance command");
+                    for id in [
+                        IDM_DETAILED,
+                        IDM_BAR_CONTINUOUS,
+                        IDM_BAR_SEGMENTED,
+                        IDM_BAR_STANDARD,
+                        IDM_BAR_SLIM,
+                    ] {
+                        assert_eq!(ids.contains(&(id as u32)), style == WidgetStyle::Classic);
+                    }
+                    for (id, checked) in items {
+                        let expected = match id as u16 {
+                            IDM_STYLE_MODERN => style == WidgetStyle::Modern,
+                            IDM_STYLE_CLASSIC => style == WidgetStyle::Classic,
+                            IDM_PALETTE_SYSTEM
+                            | IDM_FONT_LARGE
+                            | IDM_TRANSPARENT_BACKGROUND
+                            | IDM_DETAILED
+                            | IDM_BAR_CONTINUOUS
+                            | IDM_BAR_SLIM => true,
+                            _ => false,
+                        };
+                        assert_eq!(checked, expected, "command {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dark_preset_preserves_layout_transparency_and_classic_details() {
+        for style in [WidgetStyle::Modern, WidgetStyle::Classic] {
+            for transparent_background in [false, true] {
+                let original = Appearance {
+                    style,
+                    transparent_background,
+                    detailed: true,
+                    ..Appearance::default()
+                };
+                let preset = original.with_dark_taskbar_preset();
+                assert_eq!(preset.style, style);
+                assert_eq!(preset.transparent_background, transparent_background);
+                assert!(preset.detailed);
+                assert_eq!(preset.palette, Palette::HighContrastDark);
+                assert_eq!(preset.font_size, FontSize::Large);
+                assert_eq!(preset.bar_style, BarStyle::Continuous);
+                assert_eq!(preset.bar_thickness, BarThickness::Slim);
+                assert_eq!(preset.with_dark_taskbar_preset(), preset);
+            }
+        }
     }
 
     #[test]

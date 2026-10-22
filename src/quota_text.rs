@@ -11,6 +11,64 @@ const COLUMN_GAP: i32 = 8;
 /// Cell widths are tuned for 12 px text and grow with larger text.
 const BASE_FONT_PX: i32 = 12;
 
+/// Reset details remain in the hover tooltip in compact taskbar mode.
+pub fn compact_value(text: &str) -> &str {
+    match text.find('%') {
+        Some(end) if text[..end].chars().all(|c| c.is_ascii_digit()) => &text[..=end],
+        _ => text,
+    }
+}
+
+/// Preserve the reset value while dropping redundant words and whitespace.
+pub fn concise_reset(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((value, reset)) = normalized.split_once(' ') {
+        if value.ends_with('%') && reset.contains("重置") {
+            return format!("{value} ↻{}", reset.replace("重置", ""));
+        }
+    }
+    normalized
+}
+
+/// Ordered from most descriptive to narrowest; reset information is preferred
+/// over the row label. Percentage-only is reserved for physically tiny bars.
+pub fn row_text_candidates(label: &str, text: &str) -> Vec<String> {
+    let concise = concise_reset(text);
+    vec![
+        format!("{label} {text}"),
+        format!("{label} {concise}"),
+        concise,
+        format!("{label} {}", compact_value(text)),
+        compact_value(text).to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    #[test]
+    fn concise_reset_keeps_time_date_and_stale_marker() {
+        assert_eq!(concise_reset("65%  18:30重置 *"), "65% ↻18:30 *");
+        assert_eq!(concise_reset("83%  10/28重置"), "83% ↻10/28");
+        assert_eq!(concise_reset("网络"), "网络");
+        assert_eq!(concise_reset("--"), "--");
+        assert_eq!(concise_reset("65%  5m *"), "65% 5m *");
+    }
+    #[test]
+    fn percentages_are_short_and_errors_remain_visible() {
+        for (input, expected) in [
+            ("100% 23:59重置 *", "100%"),
+            ("9% · 5m", "9%"),
+            ("0%", "0%"),
+            ("--", "--"),
+            ("网络", "网络"),
+            ("429", "429"),
+        ] {
+            assert_eq!(compact_value(input), expected);
+        }
+    }
+}
+
 fn cell(width: i32, font_px: i32) -> i32 {
     (width * font_px + BASE_FONT_PX - 1) / BASE_FONT_PX
 }

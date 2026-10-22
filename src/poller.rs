@@ -530,10 +530,137 @@ fn resolve_windows_codex_path() -> String {
 
 fn build_agent() -> Result<ureq::Agent, PollError> {
     let tls = native_tls::TlsConnector::new().map_err(|_| PollError::RequestFailed)?;
-    Ok(ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
-        .tls_connector(std::sync::Arc::new(tls))
-        .build())
+        .tls_connector(std::sync::Arc::new(tls));
+    // Explorer/autostart processes need not inherit terminal proxy variables.
+    // Respect explicit env routing (including NO_PROXY); otherwise follow the
+    // current user's Windows manual proxy, reading it afresh on each refresh.
+    let env_routing = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+    if !env_routing {
+        if let Some(proxy) = windows_https_proxy().and_then(|value| ureq::Proxy::new(value).ok()) {
+            builder = builder.proxy(proxy);
+            diagnose::log("quota connection routing: Windows manual proxy");
+        }
+    }
+    Ok(builder.build())
+}
+
+fn select_windows_https_proxy(value: &str) -> Option<String> {
+    let endpoint = if value.contains('=') {
+        value
+            .split(';')
+            .filter_map(|entry| entry.trim().split_once('='))
+            .find(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("https"))?
+            .1
+            .trim()
+    } else {
+        value.trim()
+    };
+    if endpoint.is_empty() {
+        return None;
+    }
+    Some(if endpoint.contains("://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
+    })
+}
+
+fn windows_https_proxy() -> Option<String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::*;
+    unsafe {
+        let mut key = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .ok()
+        .ok()?;
+        let result = (|| {
+            let mut enabled = 0u32;
+            let mut len = 4;
+            RegQueryValueExW(
+                key,
+                w!("ProxyEnable"),
+                None,
+                None,
+                Some(&mut enabled as *mut _ as *mut u8),
+                Some(&mut len),
+            )
+            .ok()
+            .ok()?;
+            if enabled == 0 {
+                return None;
+            }
+            let mut value = [0u16; 2048];
+            let mut len = std::mem::size_of_val(&value) as u32;
+            RegQueryValueExW(
+                key,
+                PCWSTR(w!("ProxyServer").as_ptr()),
+                None,
+                None,
+                Some(value.as_mut_ptr() as *mut u8),
+                Some(&mut len),
+            )
+            .ok()
+            .ok()?;
+            let len = value.iter().position(|&v| v == 0).unwrap_or(value.len());
+            select_windows_https_proxy(&String::from_utf16_lossy(&value[..len]))
+        })();
+        let _ = RegCloseKey(key);
+        result
+    }
+}
+
+#[cfg(test)]
+mod live_quota_probe {
+    use super::*;
+    #[test]
+    fn windows_manual_proxy_selects_https_without_misusing_http_or_socks_only() {
+        assert_eq!(
+            select_windows_https_proxy("127.0.0.1:7897"),
+            Some("http://127.0.0.1:7897".into())
+        );
+        assert_eq!(
+            select_windows_https_proxy("http=one:80; https=two:81; socks=three:82"),
+            Some("http://two:81".into())
+        );
+        assert_eq!(
+            select_windows_https_proxy("http=one:80;socks=three:82"),
+            None
+        );
+        assert_eq!(select_windows_https_proxy(""), None);
+    }
+    #[test]
+    #[ignore = "queries current signed-in account without printing credentials"]
+    fn live_codex_usage_fetch() {
+        let result = poll_codex();
+        match &result {
+            Ok(data) => println!(
+                "Codex quota retrieved: session_window={} weekly_window={}",
+                data.session.resets_at.is_some(),
+                data.weekly.resets_at.is_some()
+            ),
+            Err(error) => println!("Codex quota failed: {}", error.category()),
+        }
+        assert!(result.is_ok(), "Codex usage request did not succeed");
+    }
 }
 
 fn classify_http_status(status: u16) -> PollError {
